@@ -1,0 +1,150 @@
+// Azure Landing Zone & Sandbox assessment - Azure Resource Graph queries
+// Run in: Azure portal > Resource Graph Explorer (set scope to the Tenant Root Group / Directory). Read-only.
+// Each query is numbered; the checklist "Portal steps" column refers to these numbers (ARG #n).
+
+// ARG #1 Management-group hierarchy (ORG-01/02)
+resourcecontainers | where type == 'microsoft.management/managementgroups'
+| project name, displayName = tostring(properties.displayName), parent = tostring(properties.details.parent.displayName), depth = array_length(properties.details.managementGroupAncestorsChain)
+| order by depth asc
+
+// ARG #2 Subscriptions with MG placement and offer type (BIL-01, ORG-03, SBX-02)
+resourcecontainers | where type == 'microsoft.resources/subscriptions'
+| project name, subscriptionId, state = tostring(properties.state), offer = tostring(properties.subscriptionPolicies.quotaId),
+          parentMG = tostring(properties.managementGroupAncestorsChain[0].displayName), tags
+
+// ARG #3 Policy assignments by scope and enforcement (GOV-01/02)
+policyresources | where type =~ 'microsoft.authorization/policyassignments'
+| project name, displayName = tostring(properties.displayName), scope = tostring(properties.scope), enforcementMode = tostring(properties.enforcementMode), definition = tostring(properties.policyDefinitionId)
+| order by scope asc
+
+// ARG #4 Policy compliance by assignment (GOV-03)
+policyresources | where type =~ 'microsoft.policyinsights/policystates'
+| summarize NonCompliant = countif(properties.complianceState == 'NonCompliant'), Total = count() by assignment = tostring(properties.policyAssignmentName)
+| extend PctCompliant = round(100.0 * (Total - NonCompliant) / Total, 1) | order by NonCompliant desc
+
+// ARG #5 Policy exemptions and expiry (GOV-04)
+policyresources | where type =~ 'microsoft.authorization/policyexemptions'
+| project name, category = tostring(properties.exemptionCategory), expiresOn = todatetime(properties.expiresOn), assignment = tostring(properties.policyAssignmentId), id
+
+// ARG #6 Privileged role assignments at MG / root / subscription scope (IAM-01/02/03)
+authorizationresources | where type =~ 'microsoft.authorization/roleassignments'
+| extend roleId = tostring(split(tostring(properties.roleDefinitionId), '/')[-1]), scope = tostring(properties.scope)
+| where roleId in ('8e3af657-a8ff-443c-a75c-2fe8c4bcb635','18d7d88d-d35e-4fb5-a5c3-7773c20a72d9','f58310d9-a9f6-439a-9e8d-f62e7b41a168','b24988ac-6180-42a0-ab88-20f7382dd24c')
+| extend role = case(roleId == '8e3af657-a8ff-443c-a75c-2fe8c4bcb635','Owner', roleId == '18d7d88d-d35e-4fb5-a5c3-7773c20a72d9','User Access Administrator', roleId == 'f58310d9-a9f6-439a-9e8d-f62e7b41a168','RBAC Administrator','Contributor')
+| where scope == '/' or scope has 'managementGroups' or scope matches regex '^/subscriptions/[^/]+$'
+| project scope, role, principalType = tostring(properties.principalType), principalId = tostring(properties.principalId)
+
+// ARG #7 Defender for Cloud plans per subscription (SEC-01, SBX-19)
+securityresources | where type =~ 'microsoft.security/pricings'
+| project subscriptionId, plan = name, tier = tostring(properties.pricingTier) | evaluate pivot(plan, take_any(tier))
+
+// ARG #8 Unhealthy Defender recommendations (SEC-04)
+securityresources | where type =~ 'microsoft.security/assessments' and properties.status.code == 'Unhealthy'
+| summarize Resources = count() by Recommendation = tostring(properties.displayName), Severity = tostring(properties.metadata.severity) | order by Resources desc
+
+// ARG #9 VNets, address space and peering count (NET-01/02)
+resources | where type =~ 'microsoft.network/virtualnetworks'
+| project name, subscriptionId, location, addressSpace = properties.addressSpace.addressPrefixes, peerings = array_length(properties.virtualNetworkPeerings), dns = properties.dhcpOptions.dnsServers, ddos = properties.enableDdosProtection
+
+// ARG #10 Peerings not connected / not in sync (NET-03, SBX-05)
+resources | where type =~ 'microsoft.network/virtualnetworks'
+| mv-expand p = properties.virtualNetworkPeerings
+| project vnet = name, subscriptionId, remote = tostring(p.properties.remoteVirtualNetwork.id), state = tostring(p.properties.peeringState), sync = tostring(p.properties.peeringSyncLevel)
+| where state != 'Connected' or sync != 'FullyInSync'
+
+// ARG #11 Subnets without NSG / route table (NET-12/14/19)
+resources | where type =~ 'microsoft.network/virtualnetworks'
+| mv-expand s = properties.subnets
+| extend subnet = tostring(s.name)
+| where subnet !in ('GatewaySubnet','AzureFirewallSubnet','AzureFirewallManagementSubnet','RouteServerSubnet','AzureBastionSubnet')
+| project vnet = name, subscriptionId, subnet, nsg = tostring(s.properties.networkSecurityGroup.id), routeTable = tostring(s.properties.routeTable.id), natGateway = tostring(s.properties.natGateway.id), defaultOutbound = tostring(s.properties.defaultOutboundAccess)
+| where isempty(nsg) or isempty(routeTable)
+
+// ARG #12 NSG rules allowing Internet inbound (NET-13, SBX-18)
+resources | where type =~ 'microsoft.network/networksecuritygroups'
+| mv-expand r = properties.securityRules | extend a = r.properties
+| where a.direction == 'Inbound' and a.access == 'Allow' and tostring(a.sourceAddressPrefix) in ('*','0.0.0.0/0','Internet','Any')
+| project nsg = name, subscriptionId, rule = tostring(r.name), port = tostring(a.destinationPortRange), ports = a.destinationPortRanges, priority = a.priority
+
+// ARG #13 Public IPs (Basic SKU, unattached, on NICs) (NET-15/16)
+resources | where type =~ 'microsoft.network/publicipaddresses'
+| project name, subscriptionId, sku = tostring(sku.name), ip = tostring(properties.ipAddress), attachedTo = tostring(properties.ipConfiguration.id), ddos = tostring(properties.ddosSettings.protectionMode)
+
+// ARG #14 Hub services: firewalls, gateways, ER circuits, vWAN hubs, Bastion, DDoS plans (NET-04..09)
+resources | where type in~ ('microsoft.network/azurefirewalls','microsoft.network/firewallpolicies','microsoft.network/virtualnetworkgateways','microsoft.network/expressroutecircuits',
+                            'microsoft.network/virtualhubs','microsoft.network/bastionhosts','microsoft.network/ddosprotectionplans','microsoft.network/dnsresolvers')
+| project type, name, subscriptionId, location, sku = coalesce(tostring(properties.sku.tier), tostring(properties.sku.name), tostring(sku.name)), zones
+
+// ARG #15 Private DNS zones and duplicates (NET-10)
+resources | where type =~ 'microsoft.network/privatednszones' and name startswith 'privatelink.'
+| summarize Copies = count(), Subscriptions = make_set(subscriptionId) by name | order by Copies desc
+
+// ARG #16 Log Analytics workspaces (MGT-01)
+resources | where type =~ 'microsoft.operationalinsights/workspaces'
+| project name, subscriptionId, location, sku = tostring(properties.sku.name), retentionDays = properties.retentionInDays, dailyCapGb = properties.workspaceCapping.dailyQuotaGb
+
+// ARG #17 VM agents: AMA vs legacy MMA (MGT-04)
+resources | where type =~ 'microsoft.compute/virtualmachines/extensions'
+| extend ext = tostring(properties.type) | where ext in ('AzureMonitorWindowsAgent','AzureMonitorLinuxAgent','MicrosoftMonitoringAgent','OmsAgentForLinux')
+| summarize VMs = dcount(tostring(split(id,'/extensions/')[0])) by ext
+
+// ARG #18 Backup coverage of VMs (BCD-01)
+resources | where type =~ 'microsoft.compute/virtualmachines' | project vmId = tolower(id), name, subscriptionId
+| join kind=leftouter (recoveryservicesresources | where type =~ 'microsoft.recoveryservices/vaults/backupfabrics/protectioncontainers/protecteditems'
+                       | project vmId = tolower(tostring(properties.sourceResourceId)), lastBackup = tostring(properties.lastBackupStatus)) on vmId
+| summarize Total = count(), Protected = countif(isnotempty(lastBackup))
+
+// ARG #19 Service Health alerts (MGT-07)
+resources | where type =~ 'microsoft.insights/activitylogalerts' and tostring(properties.condition) has 'ServiceHealth'
+| project name, subscriptionId, enabled = properties.enabled, scopes = properties.scopes
+
+// ARG #20 Advisor recommendations by category / impact (MGT-09)
+advisorresources | where type =~ 'microsoft.advisor/recommendations'
+| summarize Resources = count() by Category = tostring(properties.category), Impact = tostring(properties.impact), Problem = tostring(properties.shortDescription.problem) | order by Resources desc
+
+// ARG #21 Orphaned resources (GOV-10, SBX-16)
+resources
+| where (type =~ 'microsoft.compute/disks' and properties.diskState == 'Unattached')
+     or (type =~ 'microsoft.network/publicipaddresses' and isnull(properties.ipConfiguration) and isnull(properties.natGateway))
+     or (type =~ 'microsoft.network/networkinterfaces' and isnull(properties.virtualMachine) and isnull(properties.privateEndpoint))
+| project type, name, subscriptionId, resourceGroup
+
+// ARG #22 Retired / retiring services (GOV-11)
+resources
+| where type startswith 'microsoft.classic' or (type in~ ('microsoft.network/loadbalancers','microsoft.network/publicipaddresses') and sku.name == 'Basic')
+     or (type =~ 'microsoft.compute/virtualmachines' and isnotnull(properties.storageProfile.osDisk.vhd))
+| project type, name, subscriptionId, sku = tostring(sku.name)
+
+// ARG #23 Resource groups missing required tags (ORG-07) - edit tag names
+resourcecontainers | where type =~ 'microsoft.resources/subscriptions/resourcegroups'
+| where isnull(tags['CostCenter']) or isnull(tags['Owner']) or isnull(tags['Environment'])
+| project subscriptionId, name, tags
+
+// ARG #24 Resources by region (ORG-08)
+resources | summarize Resources = count() by location | order by Resources desc
+
+// ---------------- SANDBOX (set scope to the Sandbox management group) ----------------
+// ARG #25 Hybrid connectivity resources inside sandboxes (SBX-04)
+resources | where type in~ ('microsoft.network/virtualnetworkgateways','microsoft.network/expressroutecircuits','microsoft.network/virtualwans','microsoft.network/virtualhubs','microsoft.network/vpngateways','microsoft.network/connections','microsoft.network/localnetworkgateways')
+| project type, name, subscriptionId, resourceGroup
+
+// ARG #26 Sandbox peerings leaving the sandbox (SBX-05) - compare remote subscription with the sandbox list
+resources | where type =~ 'microsoft.network/virtualnetworks'
+| mv-expand p = properties.virtualNetworkPeerings | where isnotnull(p)
+| project vnet = name, subscriptionId, remoteSub = tostring(split(tostring(p.properties.remoteVirtualNetwork.id), '/')[2]), remote = tostring(p.properties.remoteVirtualNetwork.id)
+| where remoteSub != subscriptionId
+
+// ARG #27 High-cost resources in sandboxes (SBX-11)
+resources
+| where (type =~ 'microsoft.compute/virtualmachines' and tostring(properties.hardwareProfile.vmSize) matches regex '(?i)^Standard_(N|M|H|L)')
+     or type in~ ('microsoft.network/azurefirewalls','microsoft.network/ddosprotectionplans','microsoft.containerservice/managedclusters','microsoft.databricks/workspaces','microsoft.cognitiveservices/accounts','microsoft.machinelearningservices/workspaces')
+| project type, name, subscriptionId, size = coalesce(tostring(properties.hardwareProfile.vmSize), tostring(sku.name))
+
+// ARG #28 Sandbox subscriptions owner / expiry tags (SBX-12/13) - edit tag names
+resourcecontainers | where type == 'microsoft.resources/subscriptions'
+| project name, subscriptionId, owner = tostring(tags['Owner']), expiry = tostring(tags['ExpiryDate'])
+
+// ARG #29 VMs without auto-shutdown (SBX-11)
+resources | where type =~ 'microsoft.compute/virtualmachines' | project vmId = tolower(id), name, subscriptionId, size = tostring(properties.hardwareProfile.vmSize)
+| join kind=leftouter (resources | where type =~ 'microsoft.devtestlab/schedules' | project vmId = tolower(tostring(properties.targetResourceId)), status = tostring(properties.status)) on vmId
+| where status != 'Enabled'
